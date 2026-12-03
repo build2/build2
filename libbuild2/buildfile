@@ -30,6 +30,7 @@ include [allow_cycle] $bundled_modules
 # NOTE: shared imports should go into root.build.
 #
 intf_libs = $libbutl
+import impl_libs = libbutl%lib{butl-archive}
 
 lib{build2}: libul{build2}:               \
   {hxx ixx txx cxx}{* -utility-*installed \
@@ -239,7 +240,7 @@ libul{build2}: install/{hxx ixx txx cxx}{** -**.test...}
 
 libul{build2}: test/{hxx ixx txx cxx}{** -**.test...}
 
-libul{build2}: $intf_libs
+libul{build2}: $impl_libs $intf_libs
 
 # Include the generated config and version headers into the distribution (so
 # that we don't pick up installed ones) and don't remove them when cleaning in

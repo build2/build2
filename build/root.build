@@ -99,7 +99,7 @@ cxx.poptions =+ "-I$out_root" "-I$src_root"
 #
 using c.config
 
-# Imports for build2/ (or any subdirectory other than libbuild2/) should be
+# Imports for b/ or bx/ (or any subdirectory other than libbuild2/) should be
 # done here in order to get stable order in the host build configuration that
 # we embed into libbuild2.
 #

@@ -3,10 +3,16 @@
 
 #include <libbuild2/dist/operation.hxx>
 
+#include <cerrno> // ENOENT
+
 #include <libbutl/sha1.hxx>
 #include <libbutl/sha256.hxx>
 
-#include <libbutl/filesystem.hxx> // try_mkdir_p(), cpfile()
+#include <libbutl/filesystem.hxx> // try_mkdir_p(), cpfile(), file_mtime()
+
+#ifndef BUILD2_BOOTSTRAP
+#  include <libbutl-archive/archive.hxx>
+#endif
 
 #include <libbuild2/file.hxx>
 #include <libbuild2/dump.hxx>
@@ -50,6 +56,31 @@ namespace build2
              const string& pkg,
              const dir_path& dir,
              const string& ext);
+
+    struct archive_entry
+    {
+      reference_wrapper<const file> target;
+
+      // Note that archive_path is expected to be a parallel tail of
+      // filesystem_path.
+      //
+      path filesystem_path;
+      string archive_path; // Relative POSIX path within the archive.
+    };
+
+    using archive_entries = vector<archive_entry>;
+
+#ifndef BUILD2_BOOTSTRAP
+    // Note that entries may be reordered (e.g., sorted) but not altered.
+    //
+    static path
+    archive_reproducibly (context& ctx,
+                          archive_entries&,
+                          const string& pkg,
+                          const dir_path& dir,
+                          const string& ext,
+                          bool strict);
+#endif
 
     // <ext>sum <arc> > <dir>/<arc>.<ext>
     //
@@ -253,7 +284,8 @@ namespace build2
       const process_path* dist_cmd (
         cast_null<process_path> (rs.vars["dist.cmd"]));
 
-      dir_path td (dist_root / dir_path (dist_package));
+      dir_path pd (dist_package);
+      dir_path td (dist_root / pd);
 
       // We used to print 'dist <target>' at verbosity level 1 but that has
       // proven to be just noise. Though we still want to print something
@@ -700,12 +732,21 @@ namespace build2
 
       // Copy over all the files. Apply post-processing callbacks.
       //
+      // Also collect the archive entries if necessary.
+      //
+      lookup archives (rs.vars["dist.archives"]);
+      archive_entries entries;
+
+      if (archives)
+        entries.reserve (files.size ());
+
       prog = prog && show_progress (1 /* max_verb */);
       size_t prog_percent (0);
 
       for (size_t i (0), n (files.size ()); i != n; ++i)
       {
         const file& t (files[i].as<target> ().as<file> ()); // Only files.
+        path tf (t.path ().leaf ());
 
         // Figure out where this file is inside the target directory.
         //
@@ -808,11 +849,33 @@ namespace build2
               continue;
           }
 
-          if (path_match (t.path ().leaf ().string (), pat.leaf ().string ()))
+          if (path_match (tf.string (), pat.leaf ().string ()))
           {
             auto_project_env penv (*srs);
             cb.function (r, *srs, cb.data);
           }
+        }
+
+        if (archives)
+        {
+          path ap (pd / dl / (rn.empty () ? tf : rn));
+          assert (ap.relative ());
+
+          // Deriving a POSIX path for a relative path should always be
+          // possible but let's make sure for good measure.
+          //
+          string as;
+          try
+          {
+            as = ap.posix_string ();
+          }
+          catch (const invalid_path&)
+          {
+            fail << "distribution path '" << ap << "' cannot be represented "
+                 << "as POSIX path";
+          }
+
+          entries.push_back (archive_entry {t, move (r), move (as)});
         }
 
         if (prog)
@@ -846,7 +909,7 @@ namespace build2
 
       // Archive and checksum if requested.
       //
-      if (lookup as = rs.vars["dist.archives"])
+      if (archives)
       {
         lookup cs (rs.vars["dist.checksums"]);
 
@@ -870,16 +933,30 @@ namespace build2
           return pair<dir_path, string> (move (d), string (s, i));
         };
 
-        for (const path& p: cast<paths> (as))
+        for (const path& p: cast<paths> (archives))
         {
           auto ap (split (p, dist_root, "dist.archives"));
-          path a (archive (ctx, dist_root, dist_package, ap.first, ap.second));
+          const dir_path& ad (ap.first);
+          const string& ae (ap.second);
+
+          path a;
+#ifndef BUILD2_BOOTSTRAP
+          if (ae == "tar.gz" || ae == "tar")
+            a = archive_reproducibly (ctx,
+                                      entries,
+                                      dist_package,
+                                      ad,
+                                      ae,
+                                      true /* strict */); // @@ TMP
+          else
+#endif
+            a = archive (ctx, dist_root, dist_package, ad, ae);
 
           if (cs)
           {
             for (const path& p: cast<paths> (cs))
             {
-              auto cp (split (p, ap.first, "dist.checksums"));
+              auto cp (split (p, ad, "dist.checksums"));
               checksum (ctx, a, cp.first, cp.second);
             }
           }
@@ -1103,9 +1180,6 @@ namespace build2
         // at least as of 7.1 but we will let this play out naturally, in case
         // this support gets added.
         //
-        // Note also that our long-term plan is to switch to libarchive in
-        // order to generate reproducible archives.
-        //
         const char* l (nullptr); // Compression level (option).
 
 #ifdef _WIN32
@@ -1226,6 +1300,255 @@ namespace build2
       out_rm.cancel ();
       return ap;
     }
+
+#ifndef BUILD2_BOOTSTRAP
+    static path
+    archive_reproducibly (context& ctx,
+                          archive_entries& entries,
+                          const string& pkg,
+                          const dir_path& dir,
+                          const string& e,
+                          bool strict)
+    {
+      assert (e == "tar.gz" ||  e == "tar");
+
+      path an (pkg + '.' + e);
+
+      // Delete old archive for consistency with the non-reproducible version.
+      //
+      path ap (dir / an);
+      if (exists (ap, false))
+        rmfile (ctx, ap, 3 /* verbosity */);
+
+      // Only print verbosity level 1 diagnostics (there is no underlying
+      // command line).
+      //
+      if (verb == 1)
+        print_diag ("tar", dir / dir_path (pkg), ap);
+
+      // Sort the entries inside the archive.
+      //
+      // Note that the resulting order should be stable, ideally even across
+      // platforms. So we are going to compare POSIX representations of paths
+      // and do it case-sensitively, even on Windows.
+      //
+      // There is a related issue of different case spellings on case-
+      // insensitive filesystems (e.g., Windows) which will result in
+      // different archives. However, feels like this should not be an issue
+      // in normal circumstances: If the entry is remapped, then the path is
+      // stable as it comes from the buildfile. Otherwise, the path comes from
+      // the target's filesystem path, which should be stable if it is derived
+      // from names specified in buildfile or actualized if it comes from the
+      // filesystem (e.g., wildcard search), assuming the names on the
+      // filesystem are stable (which is the case for git checkouts).
+      //
+      // Having said that, it is possible to end up with non-portable archives
+      // due to case differences. Specifically, on case-insensitive
+      // filesystems (e.g., Windows) we could end up with different spellings
+      // of directory components. This would create an archive that has
+      // different semantics on case-sensitive filesystems (files will end up
+      // in different directories). Note that this also holds in reverse:
+      // directories (or files) that only differ in case would lead to an
+      // archive that will have different semantics on case-insensitive
+      // filesystems (files will end up in the same directory or override each
+      // other). So it feels we better detect and report this.
+      //
+      // The way we are going to do this is as follows: first we will sort the
+      // entries case-insensitively and then go through the list and diagnose
+      // any duplicates. Then we will re-sort it case-insensitively (which
+      // will normally be a noop). Note that we also do similar detection for
+      // directory entries below.
+      //
+      sort (entries.begin (), entries.end (),
+            [] (const archive_entry& x, const archive_entry& y)
+            {
+              return icasecmp (x.archive_path, y.archive_path) < 0;
+            });
+
+      auto diag_case = [strict] (const string& x,
+                                 const string& y,
+                                 const char* what)
+      {
+        diag_record dr (strict ? error : warn);
+
+        dr << what << " paths only differ in case"
+           << info << "path: " << x
+           << info << "path: " << y
+           << info << "distribution archive will not be portable";
+
+        dr.flush ();
+
+        if (strict)
+          throw failed ();
+      };
+
+      for (size_t i (1); i < entries.size (); ++i)
+      {
+        const archive_entry& x (entries[i - 1]);
+        const archive_entry& y (entries[i]);
+
+        if (icasecmp (x.archive_path, y.archive_path) == 0)
+          diag_case (x.archive_path, y.archive_path, "file");
+      }
+
+      sort (entries.begin (), entries.end (),
+            [] (const archive_entry& x, const archive_entry& y)
+            {
+              return x.archive_path < y.archive_path;
+            });
+
+      try
+      {
+        archive_writer aw (move (ap), e == "tar.gz" /* compress */);
+
+        // Keep track of directory entries we have already added.
+        //
+        // We don't expect too many of them and a vector allows us to create
+        // them in the natural order (see below).
+        //
+        // @@ TMP: if we pass mtime, we don't really need to keep track of
+        //         the filesystem path.
+        //
+        vector<pair<string /* archive */, dir_path /* filesystem */>> dirs;
+
+        auto add_dir_entry = [&aw,
+                              &dirs,
+                              &diag_case,
+                              ad = string ()] (const archive_entry& e,
+                                               timestamp mt) mutable
+        {
+          // Return nullopt if there is no entry, nullptr if there is an entry
+          // that matches case-sensitively, and the pointer to matching
+          // archive path -- if case-insensitively.
+          //
+          auto find_dir = [&dirs] (const string& p) -> optional<const string*>
+          {
+            auto b (dirs.begin ()), e (dirs.end ());
+
+            if (find_if (b, e,
+                         [&p] (const pair<string, dir_path>& d)
+                         {
+                           return d.first == p;
+                         }) != e)
+              return nullptr;
+            else if ((b = find_if (b, e,
+                                   [&p] (const pair<string, dir_path>& d)
+                                   {
+                                     return icasecmp (d.first, p) == 0;
+                                   })) != e)
+              return &b->first;
+            else
+              return nullopt;
+          };
+
+          const string& ap (e.archive_path);
+
+          // It is a relative POSIX path so the directory separator should be
+          // the forward slash.
+          //
+          size_t p (ap.rfind ('/'));
+
+          if (p != string::npos)
+          {
+            ad.assign (ap, 0, p + 1); // Include trailing slash.
+
+            if (optional<const string*> r = find_dir (ad))
+            {
+              if (const string* x = *r)
+                diag_case (*x, ad, "directory");
+
+              return;
+            }
+
+            // We want to add directory entries to the archive in the natual
+            // order (from parent to child) but we discover them in the
+            // opposite order. So we are going to add them all to the list
+            // first and then reverse-iterate over that to add to the
+            // archive.
+            //
+            size_t j (dirs.size ()); // Last directory entry to add.
+
+            dir_path fd (e.filesystem_path.directory ());
+
+            dirs.push_back (make_pair (ad, fd));
+
+            // See if we need to also add parent directories.
+            //
+            while ((p = ad.rfind ('/', p - 1)) != string::npos)
+            {
+              ad.resize (p + 1);
+
+              if (optional<const string*> r = find_dir (ad))
+              {
+                if (const string* x = *r)
+                  diag_case (*x, ad, "directory");
+
+                break;
+              }
+
+              fd.make_directory ();
+
+              dirs.push_back (make_pair (ad, fd));
+            }
+
+            // Add them to the archive in the reverse order so they appear in
+            // the natural order.
+            //
+            for (size_t i (dirs.size ()); i != j; i--)
+            {
+              const pair<string, dir_path>& d (dirs[i - 1]);
+
+              aw.add_dir_entry (d.second, d.first, 0755, mt);
+            }
+          }
+        };
+
+        for (const archive_entry& e: entries)
+        {
+          const path& fp (e.filesystem_path);
+
+          // Preserving directory mtimes is a red herring but we do need them
+          // to be stable. We could use, say, Unix epoch but when seeing 1970
+          // in the modification date some user may assume something is wrong.
+          // So we are going to use the mtime of the first file we are adding
+          // to the directory. This is entirely plausible (this file could
+          // have been the last entry added to this directory even if its
+          // modification time is the earliest) and it will be stable since
+          // this will always be the same file (because we add them in the
+          // sorted order).
+          //
+          timestamp mt;
+          try
+          {
+            mt = file_mtime (fp);
+
+            if (mt == timestamp_nonexistent)
+              throw_generic_error (ENOENT);
+          }
+          catch (const system_error& e)
+          {
+            fail << "unable to stat distributed file " << fp << ": " << e;
+          }
+
+          add_dir_entry (e, mt);
+
+          aw.add_file_entry (fp,
+                             false /* text */,
+                             e.archive_path,
+                             e.target.get ().is_a<exe> () ? 0755 : 0644,
+                             mt);
+        }
+
+        auto_rmfile r (aw.close ());
+        r.cancel ();
+        return r.path;
+      }
+      catch (const archive_error& e)
+      {
+        fail (location (e.file)) << e << endf;
+      }
+    }
+#endif
 
     static path
     checksum (context& ctx,
