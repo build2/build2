@@ -36,7 +36,7 @@ namespace build2
     static void
     dist_callback (const path&, const scope&, void*);
 
-    void
+    static void
     boot_post (scope& rs, const location&, module_boot_post_extra& extra)
     {
       // If the dist module is used, set its dist.package and register the
