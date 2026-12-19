@@ -3235,11 +3235,30 @@ namespace build2
       }
     }
 
+    // Diagnose source (out-qualified) targets with prerequisites (GH #518).
+    // Note: check names, not target::out, which is cleared for in source
+    // builds (see scope::find_target_type()).
+    //
+    optional<size_t> src; // Index of first source target (same in tgs).
+    for (size_t i (0); !pns.empty () && i != tns.size (); ++i)
+    {
+      if (tns[i].pair)
+      {
+        src = i;
+        break;
+      }
+    }
+
     // First enter all the targets.
     //
     small_vector<pair<reference_wrapper<target>,
                       vector<reference_wrapper<target>>>, 1>
       tgs (enter_targets (move (tns), tloc, move (gns), pns.size (), tas));
+
+    if (src)
+      fail (tloc) << "source target " << tgs[*src].first.get ()
+                  << " cannot have prerequisites" <<
+        info (ploc) << "prerequisites declared here";
 
     // Now enter each prerequisite into each target.
     //
