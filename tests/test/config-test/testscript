@@ -76,13 +76,15 @@ EOI
 # This one is a bit tricky since we need an executable to run. We don't want
 # to be building anything as part of our test project so what we do is test a
 # dummy file target with an overridden test target (note that $src_root here
-# refers to the root of the project being tested).
+# refers to the root of the project being tested). Note that the dummy file
+# is a source target, so the executable is its sibling prerequisite in the
+# directory rather than its own prerequisite (see GH #518).
 #
 +mkdir proj/units/simple
 +touch proj/units/simple/driver
 +cat <<EOI >=proj/units/simple/buildfile
 driver = $src_root/../../exe{driver}
-file{driver}@./: $driver
+./: $driver file{driver}@./
 file{driver}@./: test = $driver
 file{driver}@./: test.arguments = units/simple
 EOI

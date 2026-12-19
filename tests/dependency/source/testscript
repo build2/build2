@@ -1,0 +1,33 @@
+# file      : tests/dependency/source/testscript
+# license   : MIT; see accompanying LICENSE file
+
+.include ../../common.testscript
+
+: prerequisites
+:
+$* <<EOI 2>>/~%EOE% != 0
+file{foo}@./: file{bar}
+EOI
+%<stdin>:1:1: error: source target .*file\{foo\} cannot have prerequisites%
+%  <stdin>:1:[0-9]+: info: prerequisites declared here%
+EOE
+
+: chain
+:
+$* <<EOI 2>>/~%EOE% != 0
+./: file{foo}@./: file{bar}
+EOI
+%<stdin>:1:[0-9]+: error: source target .*file\{foo\}.* cannot have prerequisites%
+%  <stdin>:1:[0-9]+: info: prerequisites declared here%
+EOE
+
+: empty
+:
+$* <<EOI 2>>/~%EOE%
+x =
+file{foo}@./: $x
+dump file{foo}
+EOI
+<stdin>:3:1: dump:
+%  .+/file\{foo\.\}:%
+EOE
